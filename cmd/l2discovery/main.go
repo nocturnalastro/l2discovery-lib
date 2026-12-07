@@ -17,7 +17,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unsafe" //nolint:gocritic
 
 	"github.com/kelseyhightower/envconfig"
 	"github.com/redhat-cne/l2discovery-lib/exports"
@@ -33,38 +32,6 @@ import (
 #include <sys/socket.h>
 #include <string.h>
 #include <arpa/inet.h>
-
-typedef struct __attribute__((packed))
-{
-    char dest[6];
-    char sender[6];
-    uint16_t protocolType;
-} EthernetHeader;
-
-char* CreateProbe(char* senderMac)
-{
-    EthernetHeader * packet = malloc(sizeof(EthernetHeader));
-    memset(packet, 0, sizeof(EthernetHeader));
-    // Ethernet header
-    // Dest = Broadcast (ff:ff:ff:ff:ff)
-    packet->dest[0] = 0xff;
-    packet->dest[1] = 0xff;
-    packet->dest[2] = 0xff;
-    packet->dest[3] = 0xff;
-    packet->dest[4] = 0xff;
-    packet->dest[5] = 0xff;
-
-    packet->sender[0] = strtol(senderMac, NULL, 16); senderMac += 3;
-    packet->sender[1] = strtol(senderMac, NULL, 16); senderMac += 3;
-    packet->sender[2] = strtol(senderMac, NULL, 16); senderMac += 3;
-    packet->sender[3] = strtol(senderMac, NULL, 16); senderMac += 3;
-    packet->sender[4] = strtol(senderMac, NULL, 16); senderMac += 3;
-    packet->sender[5] = strtol(senderMac, NULL, 16);
-
-    packet->protocolType = htons(0x88B5); // local experimental ethertype
-
-    return (char*) packet;
-}
 
 int IfaceBind(int fd, int ifindex)
 {
@@ -103,6 +70,7 @@ const (
 var PCIMap map[string]exports.PCIAddress
 
 type config struct {
+	ProbeReplies     bool `default:"false"`
 	AllIFs           bool `default:"false"`
 	UseContainerCmds bool `default:"false"`
 }
@@ -296,18 +264,36 @@ func main() {
 		logrus.Fatalf("could not get Local interfaces, err: %s", err)
 	}
 	MacsPerIface = make(map[string]map[string]*exports.Neighbors)
+	var receivers, senders sync.WaitGroup
 	for _, iface := range macs {
 		RecordAllLocal(iface)
-		go RecvFrame(iface, macExist)
+		var ready func()
+		if cfg.ProbeReplies {
+			receivers.Add(1)
+			ready = receivers.Done
+		}
+		go RecvFrame(iface, macExist, ready)
+	}
+	receivers.Wait()
+	for _, iface := range macs {
 		if iface.IfSlaveType != bondSlave {
-			go sendProbeForever(iface)
+			senders.Add(1)
+			go func() {
+				defer senders.Done()
+				sendProbeBurst(iface, cfg.ProbeReplies)
+			}()
 		}
 	}
-	go PrintLog()
+	if cfg.ProbeReplies {
+		// The report reader must not accept a snapshot before this pod has probed.
+		senders.Wait()
+		time.Sleep(time.Second)
+	}
+	go PrintLog(cfg.ProbeReplies)
 	select {}
 }
 
-func sendProbe(iface *exports.Iface) {
+func sendProbe(iface *exports.Iface, marker string) {
 	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, syscall.ETH_P_ALL)
 	defer syscall.Close(fd)
 	if err != nil {
@@ -328,9 +314,6 @@ func sendProbe(iface *exports.Iface) {
 		panic(err)
 	}
 	C.IfaceBind(C.int(fd), C.int(iface.IfIndex))
-	ether := new(C.EthernetHeader)
-	size := uint(unsafe.Sizeof(*ether))
-	logrus.Tracef("Size : %d", size)
 	interf, err := net.InterfaceByName(senderIface)
 	if err != nil {
 		logrus.Errorf("Could not find %s interface", senderIface)
@@ -338,9 +321,12 @@ func sendProbe(iface *exports.Iface) {
 	}
 	logrus.Tracef("Interface hw address: %s", iface.IfMac)
 
-	ifaceCstr := C.CString(iface.IfMac.Data)
-
-	packet := C.GoBytes(unsafe.Pointer(C.CreateProbe(ifaceCstr)), C.int(size))
+	source, err := net.ParseMAC(iface.IfMac.Data)
+	if err != nil || len(source) != 6 {
+		logrus.Errorf("Invalid MAC on %s: %s", iface.IfName, iface.IfMac.Data)
+		return
+	}
+	packet := probeFrame(source, broadcastMAC, marker)
 
 	// Send the packet
 	var addr syscall.SockaddrLinklayer
@@ -355,7 +341,7 @@ func sendProbe(iface *exports.Iface) {
 	logrus.Tracef("Sent packet")
 }
 
-func RecvFrame(iface *exports.Iface, macsExist map[string]bool) {
+func RecvFrame(iface *exports.Iface, macsExist map[string]bool, ready func()) {
 	const (
 		recvTimeout           = 2
 		recvBufferSize        = 1024
@@ -363,7 +349,9 @@ func RecvFrame(iface *exports.Iface, macsExist map[string]bool) {
 		ptpEthertype          = "88f7"
 		allEthPacketTypes     = 0x0300
 	)
-	time.Sleep(time.Second * recvTimeout)
+	if ready == nil {
+		time.Sleep(time.Second * recvTimeout)
+	}
 	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, allEthPacketTypes)
 	defer syscall.Close(fd)
 	if err != nil {
@@ -371,16 +359,33 @@ func RecvFrame(iface *exports.Iface, macsExist map[string]bool) {
 		panic(err)
 	}
 
-	C.IfaceBind(C.int(fd), C.int(iface.IfIndex))
+	var replyMAC net.HardwareAddr
+	if result := C.IfaceBind(C.int(fd), C.int(iface.IfIndex)); ready != nil {
+		if result != 0 {
+			logrus.Fatalf("Could not bind discovery receiver on %s: %d", iface.IfName, int(result))
+		}
+		if iface.IfSlaveType != bondSlave {
+			replyMAC, _ = net.ParseMAC(iface.IfMac.Data)
+		}
+		ready()
+	}
 
 	data := make([]byte, recvBufferSize)
 	for {
-		_, _, err := syscall.Recvfrom(fd, data, 0)
-		if err != nil {
+		n, _, err := syscall.Recvfrom(fd, data, 0)
+		if err != nil || n < 14 {
 			continue
 		}
 		var aFrame Frame
-		aFrame.parse(data)
+		aFrame.parse(data[:n])
+		if len(replyMAC) == 6 && !macsExist[strings.ToUpper(aFrame.MacSa.String())] {
+			if reply := replyToProbe(data[:n], replyMAC); reply != nil {
+				addr := &syscall.SockaddrLinklayer{Ifindex: iface.IfIndex}
+				if err := syscall.Sendto(fd, reply, 0, addr); err != nil {
+					logrus.Warnf("Could not reply to discovery probe on %s: %v", iface.IfName, err)
+				}
+			}
+		}
 		mu.Lock()
 		// only processes experimental and ptp frames
 		if strings.EqualFold(aFrame.Type, experimentalEthertype) || strings.EqualFold(aFrame.Type, ptpEthertype) {
@@ -398,7 +403,7 @@ func RecvFrame(iface *exports.Iface, macsExist map[string]bool) {
 			}
 			// For PTP frames, try to decode the Announce message
 			if strings.EqualFold(aFrame.Type, ptpEthertype) {
-				if announce := parsePtpAnnounce(data); announce != nil {
+				if announce := parsePtpAnnounce(data[:n]); announce != nil {
 					if _, ok := MacsPerIface[aFrame.Type]; ok {
 						if neighbor, ok := MacsPerIface[aFrame.Type][iface.IfName]; ok {
 							if neighbor.PtpAnnounces == nil {
@@ -430,7 +435,11 @@ func RecordAllLocal(iface *exports.Iface) {
 	mu.Unlock()
 }
 
-func PrintLog() {
+func PrintLog(probeReplies bool) {
+	marker := "JSON_REPORT"
+	if probeReplies {
+		marker = "JSON_PROBE_REPLY_REPORT"
+	}
 	const logPrintPeriod = 5 // in seconds
 	for {
 		mu.Lock()
@@ -439,19 +448,23 @@ func PrintLog() {
 			logrus.Errorf("Cannot marshall MacsPerIface")
 		}
 		// Only log printed
-		fmt.Printf("JSON_REPORT%s\n", string(aString))
+		fmt.Printf("%s%s\n", marker, aString)
 		mu.Unlock()
 		time.Sleep(time.Second * logPrintPeriod)
 	}
 }
 
-func sendProbeForever(iface *exports.Iface) {
+func sendProbeBurst(iface *exports.Iface, requestReplies bool) {
+	marker := ""
+	if requestReplies {
+		marker = probeRequest
+	}
 	// sending probe frames mess with link aggregation. After sending a maximum number of probes for a given
 	// interface, stop forever. Discovery should be complete by then.
 	const maxProbes = 10
 	for i := 0; i < maxProbes; i++ {
 		time.Sleep(time.Second * 1)
-		sendProbe(iface)
+		sendProbe(iface, marker)
 	}
 }
 

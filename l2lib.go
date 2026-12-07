@@ -250,6 +250,7 @@ func (config *L2DiscoveryConfig) DiscoverL2Connectivity(ptpInterfacesOnly, allIF
 	var err error
 	// Create L2 discovery daemonset
 	config.L2DsMode = StringToL2Mode(os.Getenv("L2_DAEMONSET"))
+	probeReplies := config.L2DsMode == Managed && os.Getenv("L2DISCOVERY_PROBEREPLIES") == "true"
 	if config.L2DsMode == Managed {
 		dummyMap := map[string]string{}
 		env := []v1core.EnvVar{}
@@ -258,6 +259,9 @@ func (config *L2DiscoveryConfig) DiscoverL2Connectivity(ptpInterfacesOnly, allIF
 		}
 		if useContainerCmds {
 			env = append(env, v1core.EnvVar{Name: "L2DISCOVERY_USECONTAINERCMDS", Value: "true"})
+		}
+		if probeReplies {
+			env = append(env, v1core.EnvVar{Name: "L2DISCOVERY_PROBEREPLIES", Value: "true"})
 		}
 		_, err = daemonsets.CreateDaemonSet(L2DiscoveryDsName, L2DiscoveryNsName, L2DiscoveryContainerName, l2DiscoveryImage, dummyMap, env, timeoutDaemon,
 			L2ContainerCPUReq, L2ContainerCPULim, L2ContainerMemReq, L2ContainerMemLim)
@@ -274,7 +278,7 @@ func (config *L2DiscoveryConfig) DiscoverL2Connectivity(ptpInterfacesOnly, allIF
 	}
 	// Retry getL2Disc up to L2DiscoveryRetries times
 	for attempt := 1; attempt <= L2DiscoveryRetries; attempt++ {
-		err = config.getL2Disc(ptpInterfacesOnly)
+		err = config.getL2Disc(ptpInterfacesOnly, probeReplies)
 		if err == nil {
 			break
 		}
@@ -287,12 +291,16 @@ func (config *L2DiscoveryConfig) DiscoverL2Connectivity(ptpInterfacesOnly, allIF
 	if err != nil {
 		logrus.Errorf("failed to get l2 discovery data after %d attempts, err=%s", L2DiscoveryRetries, err)
 	}
+	reportErr := err
 	// Delete L2 discovery daemonset
 	if config.L2DsMode == Managed {
 		err = daemonsets.DeleteNamespaceIfPresent(L2DiscoveryNsName)
 		if err != nil {
 			logrus.Errorf("error deleting l2 discovery namespace, err=%s", err)
 		}
+	}
+	if probeReplies && reportErr != nil {
+		return fmt.Errorf("incomplete probe reply reports: %w", reportErr)
 	}
 	// Create a graph from the discovered data
 	err = config.createL2InternalGraph(ptpInterfacesOnly)
@@ -319,7 +327,11 @@ func (config *L2DiscoveryConfig) PrintAllNICs() {
 }
 
 // Gets the latest topology reports from the l2discovery pods
-func (config *L2DiscoveryConfig) getL2Disc(ptpInterfacesOnly bool) error {
+func (config *L2DiscoveryConfig) getL2Disc(ptpInterfacesOnly, probeReplies bool) error {
+	marker := "JSON_REPORT"
+	if probeReplies {
+		marker = "JSON_PROBE_REPLY_REPORT"
+	}
 	config.DiscoveryMap = make(map[string]map[string]map[string]*exports.Neighbors)
 	index := 0
 	keys := make([]string, 0, len(config.L2DiscoveryPods))
@@ -334,11 +346,11 @@ func (config *L2DiscoveryConfig) getL2Disc(ptpInterfacesOnly bool) error {
 		if err != nil {
 			return fmt.Errorf("failed to get logs for pod %s on node %s: %w", config.L2DiscoveryPods[k].Name, config.L2DiscoveryPods[k].Spec.NodeName, err)
 		}
-		indexReport := strings.LastIndex(podLogs, "JSON_REPORT")
+		indexReport := strings.LastIndex(podLogs, marker)
 		if indexReport == -1 {
-			return fmt.Errorf("no JSON_REPORT found in pod logs for pod %s on node %s", config.L2DiscoveryPods[k].Name, config.L2DiscoveryPods[k].Spec.NodeName)
+			return fmt.Errorf("no %s found in pod logs for pod %s on node %s", marker, config.L2DiscoveryPods[k].Name, config.L2DiscoveryPods[k].Spec.NodeName)
 		}
-		report := strings.Split(strings.Split(podLogs[indexReport:], `\n`)[0], "JSON_REPORT")[1]
+		report, _, _ := strings.Cut(podLogs[indexReport+len(marker):], "\n")
 		var discDataPerNode map[string]map[string]*exports.Neighbors
 		if err := json.Unmarshal([]byte(report), &discDataPerNode); err != nil {
 			return err
