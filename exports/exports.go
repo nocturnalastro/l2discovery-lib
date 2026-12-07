@@ -5,6 +5,16 @@ import (
 	"strings"
 )
 
+// Coordinated discovery signals shared by the agent and the library.
+const (
+	CoordinatedDiscoveryEnv = "L2DISCOVERY_COORDINATED"
+	DiscoveryReceiversReady = "L2DISCOVERY_RECEIVERS_READY"
+	DiscoveryProbesSent     = "L2DISCOVERY_PROBES_SENT"
+	DiscoveryStartFile      = "/tmp/l2discovery-start"
+	DiscoveryReportFile     = "/tmp/l2discovery-report"
+	DiscoveryReportMarker   = "JSON_REPORT"
+)
+
 // L2Info interface for L2 discovery configuration
 type L2Info interface {
 	// list of cluster interfaces indexed with a simple integer (X) for readability in the graph

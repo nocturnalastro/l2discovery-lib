@@ -250,6 +250,7 @@ func (config *L2DiscoveryConfig) DiscoverL2Connectivity(ptpInterfacesOnly, allIF
 	var err error
 	// Create L2 discovery daemonset
 	config.L2DsMode = StringToL2Mode(os.Getenv("L2_DAEMONSET"))
+	coordinated := config.L2DsMode == Managed && os.Getenv(exports.CoordinatedDiscoveryEnv) == "true"
 	if config.L2DsMode == Managed {
 		dummyMap := map[string]string{}
 		env := []v1core.EnvVar{}
@@ -259,10 +260,34 @@ func (config *L2DiscoveryConfig) DiscoverL2Connectivity(ptpInterfacesOnly, allIF
 		if useContainerCmds {
 			env = append(env, v1core.EnvVar{Name: "L2DISCOVERY_USECONTAINERCMDS", Value: "true"})
 		}
-		_, err = daemonsets.CreateDaemonSet(L2DiscoveryDsName, L2DiscoveryNsName, L2DiscoveryContainerName, l2DiscoveryImage, dummyMap, env, timeoutDaemon,
+		if coordinated {
+			env = append(env, v1core.EnvVar{Name: exports.CoordinatedDiscoveryEnv, Value: "true"})
+			defer func() {
+				if err := daemonsets.DeleteNamespaceIfPresent(L2DiscoveryNsName); err != nil {
+					logrus.Errorf("error deleting l2 discovery namespace, err=%s", err)
+				}
+			}()
+		}
+		pods, err := daemonsets.CreateDaemonSet(L2DiscoveryDsName, L2DiscoveryNsName, L2DiscoveryContainerName, l2DiscoveryImage, dummyMap, env, timeoutDaemon,
 			L2ContainerCPUReq, L2ContainerCPULim, L2ContainerMemReq, L2ContainerMemLim)
 		if err != nil {
 			return fmt.Errorf("error creating l2 discovery daemonset, err=%s", err)
+		}
+		if coordinated {
+			for i := range pods.Items {
+				pod := &pods.Items[i]
+				if pod.Spec.NodeName == "" || config.L2DiscoveryPods[pod.Spec.NodeName] != nil {
+					return fmt.Errorf("expected one discovery pod per node, got pod %s on %q", pod.Name, pod.Spec.NodeName)
+				}
+				config.L2DiscoveryPods[pod.Spec.NodeName] = pod
+			}
+			if err := config.runCoordinatedRound(); err != nil {
+				return err
+			}
+			if err := config.getL2Disc(ptpInterfacesOnly); err != nil {
+				return err
+			}
+			return config.createL2InternalGraph(ptpInterfacesOnly)
 		}
 	}
 	// Sleep a short time to allow discovery to happen (first report after 5s)
@@ -334,11 +359,11 @@ func (config *L2DiscoveryConfig) getL2Disc(ptpInterfacesOnly bool) error {
 		if err != nil {
 			return fmt.Errorf("failed to get logs for pod %s on node %s: %w", config.L2DiscoveryPods[k].Name, config.L2DiscoveryPods[k].Spec.NodeName, err)
 		}
-		indexReport := strings.LastIndex(podLogs, "JSON_REPORT")
+		indexReport := strings.LastIndex(podLogs, exports.DiscoveryReportMarker)
 		if indexReport == -1 {
 			return fmt.Errorf("no JSON_REPORT found in pod logs for pod %s on node %s", config.L2DiscoveryPods[k].Name, config.L2DiscoveryPods[k].Spec.NodeName)
 		}
-		report := strings.Split(strings.Split(podLogs[indexReport:], `\n`)[0], "JSON_REPORT")[1]
+		report := strings.Split(strings.Split(podLogs[indexReport:], `\n`)[0], exports.DiscoveryReportMarker)[1]
 		var discDataPerNode map[string]map[string]*exports.Neighbors
 		if err := json.Unmarshal([]byte(report), &discDataPerNode); err != nil {
 			return err

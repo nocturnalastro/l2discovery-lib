@@ -103,6 +103,7 @@ const (
 var PCIMap map[string]exports.PCIAddress
 
 type config struct {
+	Coordinated      bool `default:"false"`
 	AllIFs           bool `default:"false"`
 	UseContainerCmds bool `default:"false"`
 }
@@ -296,14 +297,38 @@ func main() {
 		logrus.Fatalf("could not get Local interfaces, err: %s", err)
 	}
 	MacsPerIface = make(map[string]map[string]*exports.Neighbors)
+	var receivers, senders sync.WaitGroup
+	start := make(chan struct{})
 	for _, iface := range macs {
 		RecordAllLocal(iface)
-		go RecvFrame(iface, macExist)
+		var ready func()
+		if cfg.Coordinated {
+			receivers.Add(1)
+			ready = receivers.Done
+		}
+		go RecvFrame(iface, macExist, ready)
 		if iface.IfSlaveType != bondSlave {
-			go sendProbeForever(iface)
+			senders.Add(1)
+			go func() {
+				defer senders.Done()
+				<-start
+				sendProbeForever(iface)
+			}()
 		}
 	}
-	go PrintLog()
+	if cfg.Coordinated {
+		receivers.Wait()
+		fmt.Println(exports.DiscoveryReceiversReady)
+		waitForRoundSignal(exports.DiscoveryStartFile)
+		close(start)
+		senders.Wait()
+		fmt.Println(exports.DiscoveryProbesSent)
+		waitForRoundSignal(exports.DiscoveryReportFile)
+		printReport()
+	} else {
+		close(start)
+		go PrintLog()
+	}
 	select {}
 }
 
@@ -355,7 +380,18 @@ func sendProbe(iface *exports.Iface) {
 	logrus.Tracef("Sent packet")
 }
 
-func RecvFrame(iface *exports.Iface, macsExist map[string]bool) {
+func waitForRoundSignal(path string) {
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		} else if !os.IsNotExist(err) {
+			logrus.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func RecvFrame(iface *exports.Iface, macsExist map[string]bool, ready func()) {
 	const (
 		recvTimeout           = 2
 		recvBufferSize        = 1024
@@ -363,7 +399,9 @@ func RecvFrame(iface *exports.Iface, macsExist map[string]bool) {
 		ptpEthertype          = "88f7"
 		allEthPacketTypes     = 0x0300
 	)
-	time.Sleep(time.Second * recvTimeout)
+	if ready == nil {
+		time.Sleep(time.Second * recvTimeout)
+	}
 	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, allEthPacketTypes)
 	defer syscall.Close(fd)
 	if err != nil {
@@ -371,7 +409,12 @@ func RecvFrame(iface *exports.Iface, macsExist map[string]bool) {
 		panic(err)
 	}
 
-	C.IfaceBind(C.int(fd), C.int(iface.IfIndex))
+	if result := C.IfaceBind(C.int(fd), C.int(iface.IfIndex)); ready != nil {
+		if result != 0 {
+			logrus.Fatalf("Could not bind discovery receiver on %s: %d", iface.IfName, int(result))
+		}
+		ready()
+	}
 
 	data := make([]byte, recvBufferSize)
 	for {
@@ -433,16 +476,20 @@ func RecordAllLocal(iface *exports.Iface) {
 func PrintLog() {
 	const logPrintPeriod = 5 // in seconds
 	for {
-		mu.Lock()
-		aString, err := json.Marshal(MacsPerIface)
-		if err != nil {
-			logrus.Errorf("Cannot marshall MacsPerIface")
-		}
-		// Only log printed
-		fmt.Printf("JSON_REPORT%s\n", string(aString))
-		mu.Unlock()
+		printReport()
 		time.Sleep(time.Second * logPrintPeriod)
 	}
+}
+
+func printReport() {
+	mu.Lock()
+	defer mu.Unlock()
+	report, err := json.Marshal(MacsPerIface)
+	if err != nil {
+		logrus.Errorf("Cannot marshal MacsPerIface: %v", err)
+		return
+	}
+	fmt.Printf("%s%s\n", exports.DiscoveryReportMarker, report)
 }
 
 func sendProbeForever(iface *exports.Iface) {
