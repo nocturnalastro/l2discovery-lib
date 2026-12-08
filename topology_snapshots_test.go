@@ -2,6 +2,7 @@ package l2lib
 
 import (
 	"testing"
+	"time"
 )
 
 func TestTopologySnapshotsPickUpLateNeighborWithoutMutatingSolverInput(t *testing.T) {
@@ -27,5 +28,18 @@ func TestTopologySnapshotsPickUpLateNeighborWithoutMutatingSolverInput(t *testin
 	second.GetPtpIfList()[0].IfPci.Description = "modified by solver"
 	if len(*first.GetLANs()) != 2 || first.GetPtpIfList()[0].IfPci.Description != "" {
 		t.Fatal("building or modifying the second topology changed the first snapshot")
+	}
+}
+
+func TestTopologyRetryTimeout(t *testing.T) {
+	t.Setenv("L2_DISCOVERY_TOPOLOGY_TIMEOUT", "90s")
+	if got, err := topologyRetryTimeout(); err != nil || got != 90*time.Second {
+		t.Fatalf("timeout = %v, error = %v", got, err)
+	}
+	for _, value := range []string{"0s", "-1s", "50"} {
+		t.Setenv("L2_DISCOVERY_TOPOLOGY_TIMEOUT", value)
+		if _, err := topologyRetryTimeout(); err == nil {
+			t.Fatalf("expected an error for %q", value)
+		}
 	}
 }
